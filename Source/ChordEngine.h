@@ -3,6 +3,8 @@
 #include <vector>
 #include <string>
 #include <cstdint>
+#include <map>
+#include <memory>
 
 namespace ce
 {
@@ -23,6 +25,7 @@ struct Candidate
     int root = 0;
     std::vector<int> pcs;
     float prior = 0.0f;
+    float thick = 0.0f;   // small penalty for 4-note chords
 };
 
 struct Slot
@@ -45,6 +48,7 @@ struct Params
     double startSeconds = 1e9;     // >=1e8 means "auto: first voiced frame"
     int keyTonic = -1;             // -1 = auto
     bool keyMinor = false;
+    int style = 0;                 // 0 best, 1 simple, 2 rich(7ths), 3 colourful, 4 relative key
 };
 
 struct Result
@@ -72,8 +76,40 @@ PitchTrack trackPitch(const float* mono, size_t n, double sampleRate);
 // pitch frames -> chords
 Result analyze(const PitchTrack& pt, const Params& p);
 
-// Build a Standard MIDI File (format 0) of the currently chosen chords.
-std::vector<uint8_t> chordsToMidi(const Result& r, bool includeBass = true);
-
 std::string formatTime(double seconds);
+
+// ---- a whole song: 5 alternative progressions (styles) + per-section choice + manual edits
+struct ChordSpec { std::string name, roman; int root = 0; std::vector<int> pcs; };
+struct TimelineChord { double t0 = 0, t1 = 0; bool rest = true; bool edited = false; ChordSpec c; };
+
+constexpr int NUM_STYLES = 5;
+const char* styleName (int style);
+ChordSpec specOf (const Result& r, int candIdx);
+
+struct Song
+{
+    bool valid = false;
+    std::vector<Result> styles;                 // NUM_STYLES results on the same time grid
+    std::vector<std::vector<int>> sectionList;  // per section: distinct style indices, best first
+    std::vector<int> sectionPick;               // per section: which entry of sectionList is shown
+    std::map<int, ChordSpec> edits;             // slot -> user-chosen chord
+    std::shared_ptr<const std::vector<float>> peaks;   // min/max pairs for the waveform
+    double peaksPerSecond = 100.0;
+    double duration = 0.0;
+
+    const Result& base() const { return styles[0]; }
+    int numSections() const { return (int) sectionList.size(); }
+    int styleFor (int section) const;
+    int sectionOfSlot (int slot) const;
+    const Result& resultForSlot (int slot) const;
+    TimelineChord chordAt (int slot) const;
+    std::vector<TimelineChord> timeline() const;
+    std::string keyName() const { return styles.empty() ? "" : styles[0].keyName(); }
+};
+
+Song buildSong (const PitchTrack& pt, const Params& p);
+std::vector<float> makePeaks (const float* mono, size_t n, double sampleRate, double perSecond = 100.0);
+
+// Standard MIDI File (format 0) of the timeline, starting at gridStart.
+std::vector<uint8_t> chordsToMidi (const std::vector<TimelineChord>& tl, double bpm, double gridStart, bool includeBass = true);
 }

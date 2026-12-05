@@ -152,7 +152,7 @@ static const std::vector<Tpl> MINOR_T = {
     {0,4,"i7",0.02f},{5,4,"iv7",0.02f},{7,5,"V7",0.04f},{3,3,"IIImaj7",-0.02f},{8,3,"VImaj7",-0.02f},{10,5,"VII7",-0.04f},
     {5,0,"IV (dorian)",-0.04f},{0,0,"I (picardy)",-0.12f}};
 
-static std::vector<Candidate> buildCands(int tonic, bool minor)
+static std::vector<Candidate> buildCands(int tonic, bool minor, int style)
 {
     bool fl = usesFlats(tonic, minor);
     std::vector<Candidate> v;
@@ -162,7 +162,15 @@ static std::vector<Candidate> buildCands(int tonic, bool minor)
         c.root = (tonic + t.off) % 12;
         for (int i : QI[t.q]) c.pcs.push_back((c.root + i) % 12);
         c.name = noteName(c.root, fl) + QS[t.q];
-        c.roman = t.roman; c.prior = t.prior;
+        c.roman = t.roman;
+        const bool seventh = t.q >= 3;
+        const bool colour = (t.prior <= -0.02f) && ! seventh && t.q != 2;   // borrowed / secondary chords
+        float prior = t.prior;
+        if (style == 1)      { if (seventh) prior -= 0.5f; if (colour) prior -= 0.4f; }
+        else if (style == 2) { if (seventh) prior += 0.14f; }
+        else if (style == 3) { if (colour) prior += 0.16f; }
+        c.prior = prior;
+        c.thick = (seventh && style != 2) ? 0.06f : 0.0f;
         v.push_back(c);
     }
     return v;
@@ -198,8 +206,7 @@ static float scoreSlot(const std::array<double,12>& w, const Candidate& c)
     double in = 0; for (int p : c.pcs) in += w[p];
     double out = tot - in;
     double s = in - 0.6 * out + 0.30 * w[c.root] + 0.10 * w[c.pcs[1]];
-    if (c.pcs.size() == 4) s -= 0.06;
-    return (float) (s + c.prior);
+    return (float) (s - c.thick + c.prior);
 }
 
 static float transBonus(const Candidate& a, const Candidate& b, bool same)
@@ -232,9 +239,14 @@ Result analyze(const PitchTrack& pt, const Params& p)
     auto keys = detectKeys(glob);
     if (p.keyTonic >= 0) { R.tonic = p.keyTonic; R.minor = p.keyMinor; R.autoKey = false; R.keyScore = 0; }
     else { R.tonic = keys[0].tonic; R.minor = keys[0].minor; R.keyScore = keys[0].score; R.autoKey = true; }
+    if (p.style == 4)   // relative key reading of the same melody
+    {
+        if (R.minor) { R.tonic = (R.tonic + 3) % 12; R.minor = false; }
+        else         { R.tonic = (R.tonic + 9) % 12; R.minor = true; }
+    }
     for (size_t i = 0; i < keys.size() && R.otherKeys.size() < 3; ++i)
         if (!(keys[i].tonic == R.tonic && keys[i].minor == R.minor)) R.otherKeys.push_back(keys[i]);
-    R.cands = buildCands(R.tonic, R.minor);
+    R.cands = buildCands(R.tonic, R.minor, p.style);
 
     const double beat = 60.0 / p.bpm;
     const double slotLen = beat * p.quartersPerBar / std::max(1, p.chordsPerBar);
@@ -327,18 +339,18 @@ static void vlq(std::vector<uint8_t>& o, uint32_t v)
 static void be32(std::vector<uint8_t>& o, uint32_t v) { for (int s = 24; s >= 0; s -= 8) o.push_back((uint8_t) (v >> s)); }
 static void be16(std::vector<uint8_t>& o, uint16_t v) { o.push_back((uint8_t) (v >> 8)); o.push_back((uint8_t) v); }
 
-std::vector<uint8_t> chordsToMidi(const Result& r, bool includeBass)
+std::vector<uint8_t> chordsToMidi(const std::vector<TimelineChord>& tl, double bpm, double gridStart, bool includeBass)
 {
     const int PPQ = 480;
     struct Ev { uint32_t tick; int on; int note; };
     std::vector<Ev> evs;
-    const double ticksPerSec = r.params.bpm / 60.0 * PPQ;
-    for (const auto& s : r.slots)
+    const double ticksPerSec = bpm / 60.0 * PPQ;
+    for (const auto& s : tl)
     {
-        if (s.rest || s.chosen < 0) continue;
-        const auto& c = r.cands[s.chosen];
-        uint32_t a = (uint32_t) std::llround((s.t0 - r.gridStart) * ticksPerSec);
-        uint32_t b = (uint32_t) std::llround((s.t1 - r.gridStart) * ticksPerSec);
+        if (s.rest) continue;
+        const auto& c = s.c;
+        uint32_t a = (uint32_t) std::max(0.0, (double) std::llround((s.t0 - gridStart) * ticksPerSec));
+        uint32_t b = (uint32_t) std::max(0.0, (double) std::llround((s.t1 - gridStart) * ticksPerSec));
         if (b > a + 10) b -= 5;
         for (int pc : c.pcs)
         {
@@ -354,7 +366,7 @@ std::vector<uint8_t> chordsToMidi(const Result& r, bool includeBass)
     std::stable_sort(evs.begin(), evs.end(), [](const Ev& x, const Ev& y) { if (x.tick != y.tick) return x.tick < y.tick; return x.on < y.on; });
 
     std::vector<uint8_t> trk;
-    uint32_t mpqn = (uint32_t) std::llround(60000000.0 / r.params.bpm);
+    uint32_t mpqn = (uint32_t) std::llround(60000000.0 / bpm);
     vlq(trk, 0); trk.push_back(0xFF); trk.push_back(0x51); trk.push_back(3);
     trk.push_back((mpqn >> 16) & 255); trk.push_back((mpqn >> 8) & 255); trk.push_back(mpqn & 255);
     uint32_t last = 0;
@@ -372,5 +384,119 @@ std::vector<uint8_t> chordsToMidi(const Result& r, bool includeBass)
     be32(f, (uint32_t) trk.size());
     f.insert(f.end(), trk.begin(), trk.end());
     return f;
+}
+
+// ---------------------------------------------------------------- song
+const char* styleName(int s)
+{
+    static const char* n[NUM_STYLES] = {"Best match", "Simple triads", "Rich (7ths)", "Colourful", "Relative key"};
+    return n[std::max(0, std::min(NUM_STYLES - 1, s))];
+}
+
+ChordSpec specOf(const Result& r, int idx)
+{
+    ChordSpec s;
+    if (idx < 0 || idx >= (int) r.cands.size()) return s;
+    const auto& c = r.cands[(size_t) idx];
+    s.name = c.name; s.roman = c.roman; s.root = c.root; s.pcs = c.pcs;
+    return s;
+}
+
+int Song::styleFor(int sec) const
+{
+    if (sec < 0 || sec >= (int) sectionList.size()) return 0;
+    const auto& l = sectionList[(size_t) sec];
+    int pick = sec < (int) sectionPick.size() ? sectionPick[(size_t) sec] : 0;
+    pick = std::max(0, std::min((int) l.size() - 1, pick));
+    return l[(size_t) pick];
+}
+
+int Song::sectionOfSlot(int slot) const
+{
+    if (styles.empty() || slot < 0 || slot >= (int) styles[0].slots.size()) return -1;
+    return styles[0].slots[(size_t) slot].section;
+}
+
+const Result& Song::resultForSlot(int slot) const
+{
+    int sec = sectionOfSlot(slot);
+    return styles[(size_t) (sec < 0 ? 0 : styleFor(sec))];
+}
+
+TimelineChord Song::chordAt(int slot) const
+{
+    TimelineChord t;
+    const auto& s0 = styles[0].slots[(size_t) slot];
+    t.t0 = s0.t0; t.t1 = s0.t1;
+    if (s0.rest) return t;
+    auto it = edits.find(slot);
+    if (it != edits.end()) { t.rest = false; t.edited = true; t.c = it->second; return t; }
+    const Result& R = resultForSlot(slot);
+    const Slot& s = R.slots[(size_t) slot];
+    if (s.rest || s.best < 0) return t;
+    t.rest = false; t.c = specOf(R, s.best);
+    return t;
+}
+
+std::vector<TimelineChord> Song::timeline() const
+{
+    std::vector<TimelineChord> v;
+    if (! valid) return v;
+    for (int i = 0; i < (int) styles[0].slots.size(); ++i) v.push_back(chordAt(i));
+    return v;
+}
+
+Song buildSong(const PitchTrack& pt, const Params& base)
+{
+    Song S;
+    for (int st = 0; st < NUM_STYLES; ++st)
+    {
+        Params p = base; p.style = st;
+        S.styles.push_back(analyze(pt, p));
+    }
+    if (! S.styles[0].valid) return S;
+    for (int st = 1; st < NUM_STYLES; ++st)
+        if (! S.styles[(size_t) st].valid || S.styles[(size_t) st].slots.size() != S.styles[0].slots.size())
+            S.styles[(size_t) st] = S.styles[0];
+
+    const int nSec = S.styles[0].numSections;
+    S.sectionList.assign((size_t) nSec, {});
+    S.sectionPick.assign((size_t) nSec, 0);
+    for (int sec = 0; sec < nSec; ++sec)
+    {
+        std::vector<std::string> seen;
+        for (int st = 0; st < NUM_STYLES; ++st)
+        {
+            std::string sig;
+            const auto& R = S.styles[(size_t) st];
+            for (size_t i = 0; i < R.slots.size(); ++i)
+                if (S.styles[0].slots[i].section == sec && R.slots[i].best >= 0)
+                    sig += R.cands[(size_t) R.slots[i].best].name + "|";
+            if (std::find(seen.begin(), seen.end(), sig) == seen.end())
+            {
+                seen.push_back(sig);
+                S.sectionList[(size_t) sec].push_back(st);
+            }
+        }
+    }
+    S.peaksPerSecond = 100.0;
+    S.duration = pt.duration;
+    S.valid = true;
+    return S;
+}
+
+std::vector<float> makePeaks(const float* x, size_t n, double sr, double perSec)
+{
+    const size_t per = (size_t) std::max(1.0, sr / perSec);
+    const size_t bins = n / per + 1;
+    std::vector<float> out(bins * 2, 0.0f);
+    for (size_t b = 0; b < bins; ++b)
+    {
+        float lo = 0, hi = 0;
+        const size_t a = b * per, e = std::min(n, a + per);
+        for (size_t i = a; i < e; ++i) { lo = std::min(lo, x[i]); hi = std::max(hi, x[i]); }
+        out[b * 2] = lo; out[b * 2 + 1] = hi;
+    }
+    return out;
 }
 }
